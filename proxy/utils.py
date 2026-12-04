@@ -150,14 +150,95 @@ def set_x25519(context: ssl.SSLContext) -> None:
         pass
 
 
+def _collect_windows_certs_pem() -> str:
+    """Сертификаты хранилищ Windows (ROOT, CA) в виде PEM-строки.
+
+    ssl.create_default_context() на Windows грузит эти же хранилища через
+    _load_windows_store_certs, но падает целиком с ssl.SSLError
+    ([ASN1] nested asn1 error), если в хранилище есть хотя бы одна запись,
+    которую OpenSSL не может разобрать (например, сертификат Check Point
+    Endpoint Root CA). Здесь перебор идёт по одному сертификату, и битые
+    записи просто пропускаются.
+    """
+    if sys.platform != 'win32':
+        return ''
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _CERT_CONTEXT(ctypes.Structure):
+            _fields_ = [
+                ('dwCertEncodingType', wintypes.DWORD),
+                ('pbCertEncoded', ctypes.c_void_p),
+                ('cbCertEncoded', wintypes.DWORD),
+                ('pCertInfo', ctypes.c_void_p),
+                ('hCertStore', ctypes.c_void_p),
+            ]
+
+        crypt32 = ctypes.WinDLL('crypt32')
+        crypt32.CertOpenSystemStoreW.restype = ctypes.c_void_p
+        crypt32.CertOpenSystemStoreW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        crypt32.CertEnumCertificatesInStore.restype = ctypes.c_void_p
+        crypt32.CertEnumCertificatesInStore.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        crypt32.CertCloseStore.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+
+        scratch = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        parts = []
+        for store_name in ('ROOT', 'CA'):
+            handle = crypt32.CertOpenSystemStoreW(0, store_name)
+            if not handle:
+                continue
+            prev = None
+            try:
+                while True:
+                    ptr = crypt32.CertEnumCertificatesInStore(handle, prev)
+                    if not ptr:
+                        break
+                    prev = ptr
+                    cert_ctx = ctypes.cast(ptr, ctypes.POINTER(_CERT_CONTEXT)).contents
+                    der = ctypes.string_at(cert_ctx.pbCertEncoded, cert_ctx.cbCertEncoded)
+                    pem = ssl.DER_cert_to_PEM_cert(der)
+                    try:
+                        scratch.load_verify_locations(cadata=pem)
+                    except ssl.SSLError:
+                        continue
+                    parts.append(pem)
+            finally:
+                crypt32.CertCloseStore(handle, 0)
+        return '\n'.join(parts)
+    except Exception:
+        return ''
+
+
+_windows_certs_cache: Optional[str] = None
+
+
+def _windows_store_certs_pem() -> str:
+    global _windows_certs_cache
+    if _windows_certs_cache is None:
+        _windows_certs_cache = _collect_windows_certs_pem()
+    return _windows_certs_cache
+
+
 def create_ssl_context(*, check_hostname: bool = True) -> ssl.SSLContext:
-    context = ssl.create_default_context()
+    # ssl.create_default_context() на Windows загружает сертификаты из
+    # хранилища целиком и падает на битых записях (см.
+    # _collect_windows_certs_pem). Контекст собирается вручную: certifi +
+    # хранилище Windows без битых сертификатов.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
     bundle_dir = getattr(sys, '_MEIPASS', None)
     try:
         cafile = (os.path.join(bundle_dir, 'certifi', 'cacert.pem')
                   if bundle_dir else certifi.where())
         context.load_verify_locations(cafile=cafile)
+    except Exception:
+        pass
+
+    try:
+        store_pem = _windows_store_certs_pem()
+        if store_pem:
+            context.load_verify_locations(cadata=store_pem)
     except Exception:
         pass
 
