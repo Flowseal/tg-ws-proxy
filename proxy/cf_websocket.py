@@ -17,6 +17,7 @@ class CfConStats:
     no_tls: int = 0
 
 CF_TIMEOUT_COOLDOWN = 30.0
+CF_ERROR_COOLDOWN = 30.0
 CF_CONNECT_TIMEOUTS = (3.0, 3.0, 5.0, 5.0, 10.0)
 _cf_timeout_until: Dict[Tuple[str, bool], float] = {}
 _cf_connection_stats = CfConStats()
@@ -26,6 +27,13 @@ def reset_cf_timeouts() -> None:
     _cf_timeout_until.clear()
     _cf_connection_stats.no_tls = 0
     _cf_connection_stats.tls = 0
+
+
+def _pause(key: Tuple[str, bool], now: float, delay: float) -> None:
+    for old_key, until in list(_cf_timeout_until.items()):
+        if until + CF_TIMEOUT_COOLDOWN <= now:
+            del _cf_timeout_until[old_key]
+    _cf_timeout_until[key] = now + delay
 
 
 def cf_prefers_tls() -> bool:
@@ -69,10 +77,7 @@ async def connect_cf_domains(candidates: Iterable[Tuple[str, str]], *, label: st
         except (asyncio.TimeoutError, TimeoutError):
             now = time.monotonic()
             if retry_at is not None or key not in _cf_timeout_until:
-                for old_key, until in list(_cf_timeout_until.items()):
-                    if until + CF_TIMEOUT_COOLDOWN <= now:
-                        del _cf_timeout_until[old_key]
-                _cf_timeout_until[key] = now + CF_TIMEOUT_COOLDOWN
+                _pause(key, now, CF_TIMEOUT_COOLDOWN)
                 log.warning('[%s] CF WebSocket timed out (host=%s tls=%s); retry in %.0fs',
                             label, host, use_tls, CF_TIMEOUT_COOLDOWN)
             timeouts += 1
@@ -80,17 +85,28 @@ async def connect_cf_domains(candidates: Iterable[Tuple[str, str]], *, label: st
                 break
             continue
 
+        except OSError as exc:
+            # A dead front often answers with an immediate connect error
+            # (ECONNREFUSED, EHOSTUNREACH, WinError 52/10060) instead of a
+            # timeout. Without a cooldown every client re-dials it.
+            now = time.monotonic()
+            if retry_at is not None or key not in _cf_timeout_until:
+                _pause(key, now, CF_ERROR_COOLDOWN)
+                log.warning('[%s] CF WebSocket connect error (host=%s tls=%s): %r; '
+                            'retry in %.0fs',
+                            label, host, use_tls, exc, CF_ERROR_COOLDOWN)
+            ws = None
+
         except Exception as exc:
             log.warning('[%s] CF WebSocket failed (host=%s tls=%s): %r', label, host, use_tls, exc)
             ws = None
 
         finally:
             if retry_at is not None and _cf_timeout_until.get(key) == math.inf:
-                _cf_timeout_until[key] = retry_at
-
-        _cf_timeout_until.pop(key, None)
+                _cf_timeout_until.pop(key, None)
 
         if ws is not None:
+            _cf_timeout_until.pop(key, None)
             if use_tls:
                 _cf_connection_stats.tls += 1
             else:
