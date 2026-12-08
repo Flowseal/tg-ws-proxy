@@ -422,6 +422,48 @@ class WrapTlsRecordTest(unittest.TestCase):
         self.assertEqual(wrap_tls_record(b''), b'')
 
 
+class FakeTlsStreamTest(unittest.IsolatedAsyncioTestCase):
+    def stream(self, data):
+        reader = asyncio.StreamReader()
+        reader.feed_data(data)
+        reader.feed_eof()
+        return fake_tls.FakeTlsStream(reader, Mock())
+
+    async def test_read_at_record_boundary(self):
+        stream = self.stream(wrap_tls_record(b'hello'))
+        self.assertEqual(await stream.read(2), b'he')
+        self.assertEqual(await stream.read(8), b'llo')
+        self.assertEqual(await stream.read(8), b'')
+
+    async def test_readexactly_at_record_boundary(self):
+        stream = self.stream(wrap_tls_record(b'hello'))
+        with self.assertRaises(asyncio.IncompleteReadError) as ctx:
+            await stream.readexactly(6)
+        self.assertEqual(ctx.exception.partial, b'hello')
+        self.assertEqual(ctx.exception.expected, 6)
+
+    async def test_truncated_record(self):
+        record = wrap_tls_record(b'hello')
+        for data, partial, expected in (
+            (record[:2], record[:2], 5),
+            (struct.pack('>BHH', TLS_RECORD_CCS, 0x0303, 1), b'', 1),
+            (record[:5], b'', 5),
+        ):
+            with self.subTest(data=data):
+                with self.assertRaises(asyncio.IncompleteReadError) as ctx:
+                    await self.stream(data).read(8)
+                self.assertEqual(ctx.exception.partial, partial)
+                self.assertEqual(ctx.exception.expected, expected)
+
+    async def test_partially_delivered_body(self):
+        stream = self.stream(wrap_tls_record(b'hello')[:-3])
+        self.assertEqual(await stream.read(8), b'he')
+        with self.assertRaises(asyncio.IncompleteReadError) as ctx:
+            await stream.read(8)
+        self.assertEqual(ctx.exception.partial, b'')
+        self.assertEqual(ctx.exception.expected, 3)
+
+
 class ReplayCacheTest(unittest.TestCase):
     def test_second_sighting_within_window_is_a_replay(self):
         cache = fake_tls._ReplayCache(window=10, size=8)
