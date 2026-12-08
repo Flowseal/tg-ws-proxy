@@ -404,12 +404,17 @@ class FakeTlsStream:
         if self._read_left > 0:
             data = await self._reader.read(self._read_left)
             if not data:
-                return b''
+                raise asyncio.IncompleteReadError(b'', self._read_left)
             self._read_left -= len(data)
             return data
 
         while True:
-            hdr = await self._reader.readexactly(5)
+            try:
+                hdr = await self._reader.readexactly(5)
+            except asyncio.IncompleteReadError as exc:
+                if exc.partial:
+                    raise
+                return b''
             rtype = hdr[0]
             rec_len = struct.unpack('>H', hdr[3:5])[0]
 
@@ -422,8 +427,8 @@ class FakeTlsStream:
                 return b''
 
             data = await self._reader.read(min(rec_len, 65536))
-            if not data:
-                return b''
+            if not data and rec_len:
+                raise asyncio.IncompleteReadError(b'', rec_len)
             remaining = rec_len - len(data)
             if remaining > 0:
                 self._read_left = remaining
