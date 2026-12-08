@@ -99,6 +99,7 @@ CONFIG_FILE = APP_DIR / "config.json"
 LOG_FILE = APP_DIR / "proxy.log"
 FIRST_RUN_MARKER = APP_DIR / ".first_run_done_mtproto"
 IPV6_WARN_MARKER = APP_DIR / ".ipv6_warned"
+EXTERNALLY_MANAGED_MARKER = APP_DIR / ".externally_managed"
 
 DEFAULT_CONFIG: Dict[str, Any] = default_tray_config()
 
@@ -518,6 +519,9 @@ def check_update_async(
     when a newer version is available.
     """
     if not cfg.get("check_updates", True):
+        return
+
+    if EXTERNALLY_MANAGED_MARKER.exists():
         return
 
     def _work() -> None:
