@@ -587,6 +587,36 @@ def ensure_ctk_thread(ctk: Any, mode: str = "auto") -> bool:
     return _ctk_root is not None
 
 
+def ctk_copy_text(ctk: Any, text: str, mode: str = "auto") -> bool:
+    """Copy text through the app's Tk root."""
+    # shortcut: Tk owns the selection only while the app runs and goes via
+    # X11/XWayland. pyperclip relies on optional external tools/bindings,
+    # none are guaranteed on minimal installs. Upgrade: GTK if the
+    # X11<->Wayland clipboard bridge breaks, wl-copy if paste-after-exit matters.
+    if not ensure_ctk_thread(ctk, mode):
+        return False
+    done = threading.Event()
+    errors = []
+
+    def _set():
+        try:
+            # drop ownership first so Klipper/XFixes sees the change, not just
+            # the same owner with updated data
+            _ctk_root.selection_clear(selection='CLIPBOARD')
+            _ctk_root.clipboard_clear()
+            _ctk_root.clipboard_append(text)
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            done.set()
+
+    try:
+        _ctk_root.after(0, _set)
+    except Exception:
+        return False
+    return done.wait(timeout=3.0) and not errors
+
+
 def ctk_run_dialog(build_fn: Callable[[threading.Event], None]) -> None:
     if _ctk_root is None:
         return
