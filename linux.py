@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+import base64
+import io
 import os
 import subprocess
 import sys
 import threading
 import time
+import tkinter as tk
 import webbrowser
 from typing import Optional
 
 import customtkinter as ctk
 import pyperclip
 import pystray
-from PIL import Image, ImageTk
+from PIL import Image
 
 from proxy import __version__, get_link_host
 
@@ -48,6 +51,7 @@ def _msgbox(kind: str, text: str, title: str, **kw):
 
     root = _tk.Tk()
     root.withdraw()
+    _apply_window_icon(root)
     try:
         root.attributes("-topmost", True)
     except Exception:
@@ -71,9 +75,16 @@ def _ask_yes_no(text: str, title: Optional[str] = None) -> bool:
 
 def _apply_window_icon(root) -> None:
     icon_img = load_icon()
-    if icon_img:
-        root._ctk_icon_photo = ImageTk.PhotoImage(icon_img.resize((64, 64)))
-        root.iconphoto(False, root._ctk_icon_photo)
+    if not icon_img:
+        return
+    buf = io.BytesIO()
+    icon_img.resize((64, 64)).save(buf, format="PNG")
+    # Tk decodes the PNG itself, so the frozen build doesn't need PIL._imagingtk.
+    # iconphoto is X11/XWayland; native Wayland takes the icon from .desktop/app_id
+    photo = tk.PhotoImage(
+        master=root, data=base64.b64encode(buf.getvalue()).decode("ascii"))
+    root._ctk_icon_photo = photo
+    root.iconphoto(True, photo)
 
 
 # tray callbacks
