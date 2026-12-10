@@ -37,11 +37,12 @@ On first launch, a window will open with instructions. The application runs in t
 When update checks are enabled in settings, the app offers to update itself on startup and installs the new version:
 
 - installed from `.deb`/`.rpm` — the new package is downloaded and installed by the package manager (via `pkexec`, password confirmation required);
-- standalone binary — replaced in place if its directory is writable, otherwise also via `pkexec`.
+- standalone binary — replaced in place if its directory is writable, otherwise also via `pkexec`;
+- AUR packages `tg-ws-proxy-bin` and `tg-ws-proxy-git` — updated with `paru` or `yay` without showing the `PKGBUILD` (privileges are requested via `pkexec`). If AUR does not have the new version yet or no helper is installed, the release page is opened.
 
-The downloaded file is checked against the response length and the SHA-256 digest from the release; a corrupted download is never installed. The app restarts automatically after the update.
+A file downloaded from the release is checked against the response length and the SHA-256 digest from the release; a corrupted download is never installed. The app restarts automatically after the update.
 
-For AUR packages, `pip` installs, and non-x86_64 architectures the previous behaviour applies — the release page is opened.
+For `pip` installs, other AUR packages, and non-x86_64 architectures the previous behaviour applies — the release page is opened.
 
 ## Configuring Telegram Desktop
 
