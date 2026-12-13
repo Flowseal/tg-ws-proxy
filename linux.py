@@ -258,9 +258,9 @@ def _trigger_update_flow(icon=None, item=None) -> None:
             if _tray_icon is not None:
                 _tray_icon.menu = _build_menu()
             kind = detect_install_kind() if IS_FROZEN else None
-            asset = find_asset(asset_name(kind)) if kind else None
+            asset = find_asset(asset_name(kind)) if kind and kind != "aur" else None
             page_url = st["html_url"] or RELEASES_PAGE_URL
-            if not asset:
+            if not asset and kind != "aur":
                 if _ask_yes_no(t("update.ask_open", version=st["latest"]), t("app.update_title")):
                     webbrowser.open(page_url)
                 return
@@ -275,12 +275,15 @@ def _trigger_update_flow(icon=None, item=None) -> None:
     threading.Thread(target=_work, daemon=True, name="manual-update").start()
 
 
-def _install_update(kind: str, asset: dict, page_url: str) -> None:
-    from utils.linux_update import apply_update
+def _install_update(kind: str, asset: Optional[dict], page_url: str) -> None:
+    from utils.linux_update import apply_aur_update, apply_update
 
-    err = apply_update(
-        kind, asset["url"], digest=asset.get("digest", ""), log=log,
-    )
+    if asset is None:  # AUR: the helper fetches everything itself
+        err = apply_aur_update(log=log)
+    else:
+        err = apply_update(
+            kind, asset["url"], digest=asset.get("digest", ""), log=log,
+        )
     if err is None:
         log.info("Update installed, restarting")
         _restart_after_update()

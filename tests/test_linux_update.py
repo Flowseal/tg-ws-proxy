@@ -60,7 +60,7 @@ class DetectInstallKindTest(unittest.TestCase):
     def test_package_without_pkexec_is_unsupported(self):
         self.assertIsNone(self._detect(tools=('dpkg-query',), owned_by='dpkg-query'))
 
-    def test_aur_install_is_unsupported(self):
+    def test_aur_install_without_helper_is_unsupported(self):
         self.assertIsNone(
             self._detect(tools=('pacman', 'pkexec'), owned_by='pacman'),
         )
@@ -76,6 +76,59 @@ class DetectInstallKindTest(unittest.TestCase):
 
     def test_non_amd64_is_unsupported(self):
         self.assertIsNone(self._detect(machine='aarch64'))
+
+
+class AurUpdateTest(unittest.TestCase):
+    exe = Path('/usr/bin/tg-ws-proxy')
+
+    def _cmd(self, tools, *, owner='tg-ws-proxy-bin', newer=True, root=False):
+        with mock.patch.object(linux_update.shutil, 'which', side_effect=lambda n: n if n in tools else None), \
+                mock.patch.object(linux_update, '_pacman_owner', return_value=owner), \
+                mock.patch.object(linux_update, '_run_quiet', return_value=newer) as query, \
+                mock.patch.object(linux_update, '_is_root', return_value=root):
+            cmd = linux_update.aur_update_cmd(self.exe)
+        self.query = query
+        return cmd
+
+    def test_paru_is_preferred_and_only_owner_is_updated(self):
+        self.assertEqual(
+            self._cmd(('yay', 'paru', 'pkexec')),
+            ['paru', '-S', '--aur', '--noconfirm', '--sudo', 'pkexec', 'tg-ws-proxy-bin'],
+        )
+        self.query.assert_called_once_with(['paru', '-Qua', 'tg-ws-proxy-bin'])
+
+    def test_yay_is_the_fallback(self):
+        self.assertEqual(self._cmd(('yay', 'pkexec'))[0], 'yay')
+
+    def test_unsupported_setups(self):
+        self.assertIsNone(self._cmd(('pkexec',)))
+        self.assertIsNone(self._cmd(('paru',)))
+        self.assertIsNone(self._cmd(('paru', 'pkexec'), root=True))
+        self.assertIsNone(self._cmd(('paru', 'pkexec'), owner=None))
+
+    def test_package_not_yet_updated_in_aur_is_skipped(self):
+        self.assertIsNone(self._cmd(('paru', 'pkexec'), newer=False))
+
+    def test_aur_install_is_detected(self):
+        for cmd, kind in ((['paru'], 'aur'), (None, None)):
+            with mock.patch.object(linux_update.platform, 'machine', return_value='x86_64'), \
+                    mock.patch.object(linux_update.shutil, 'which', return_value='/usr/bin/x'), \
+                    mock.patch.object(linux_update, '_run_quiet', return_value=True), \
+                    mock.patch.object(linux_update, 'aur_update_cmd', return_value=cmd):
+                self.assertEqual(linux_update.detect_install_kind(self.exe), kind)
+
+    def test_apply_reports_helper_failure_and_timeout(self):
+        timeout = subprocess.TimeoutExpired('paru', 600)
+        for result, expected in (({'return_value': _Proc(0)}, None),
+                                 ({'return_value': _Proc(1, stderr=b'failed')}, 'failed'),
+                                 ({'side_effect': timeout}, str(timeout))):
+            with mock.patch.object(linux_update, 'aur_update_cmd', return_value=['paru']), \
+                    mock.patch.object(linux_update.subprocess, 'run', **result):
+                self.assertEqual(linux_update.apply_aur_update(), expected)
+
+    def test_apply_without_available_update_is_an_error(self):
+        with mock.patch.object(linux_update, 'aur_update_cmd', return_value=None):
+            self.assertIsNotNone(linux_update.apply_aur_update())
 
 
 class InstallCmdTest(unittest.TestCase):

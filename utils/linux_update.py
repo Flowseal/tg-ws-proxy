@@ -1,11 +1,12 @@
 """
 In-place update on Linux.
 
-Detects how the app is installed (deb/rpm package or a standalone binary)
+Detects how the app is installed (deb/rpm/AUR package or a standalone binary)
 and updates it without a manual download: packages go through the package
-manager, a standalone binary is replaced with the release file. Without
-write access the install runs through pkexec. Unsupported setups (AUR, pip,
-non-amd64, no pkexec) yield None and the caller shows the release page.
+manager or an AUR helper, a standalone binary is replaced with the release
+file. Without write access the install runs through pkexec. Unsupported setups
+(pip, non-amd64, no pkexec or AUR helper) yield None and the caller shows the
+release page.
 """
 from __future__ import annotations
 
@@ -26,6 +27,8 @@ BINARY_ASSET = "TgWsProxy_linux_amd64"
 
 # install kind -> release asset suffix
 ASSET_SUFFIX = {"binary": "", "deb": ".deb", "rpm": ".rpm"}
+
+AUR_HELPERS = ("paru", "yay")
 
 _INSTALL_TIMEOUT_SEC = 600.0
 
@@ -59,13 +62,41 @@ def _elevate() -> List[str]:
     return [] if _is_root() else ["pkexec"]
 
 
+def _pacman_owner(exe: Path) -> Optional[str]:
+    """Name of the pacman package that owns the file."""
+    try:
+        proc = subprocess.run(
+            ["pacman", "-Qqo", str(exe)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=15, env=relaunch_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.decode("utf-8", "replace").strip() or None
+
+
+def aur_update_cmd(exe: Path) -> Optional[List[str]]:
+    """Command that updates the AUR package, None if it cannot be updated."""
+    # makepkg refuses to run as root, and a tray app has no terminal for sudo
+    if _is_root() or not shutil.which("pkexec"):
+        return None
+    helper = next((h for h in AUR_HELPERS if shutil.which(h)), None)
+    package = _pacman_owner(exe) if helper else None
+    # AUR can lag behind the release: -Qua succeeds only if it has a newer version
+    if not package or not _run_quiet([helper, "-Qua", package]):
+        return None
+    return [helper, "-S", "--aur", "--noconfirm", "--sudo", "pkexec", package]
+
+
 def detect_install_kind(exe: Optional[Path] = None) -> Optional[str]:
-    """How the app is installed: "deb", "rpm", "binary" or None."""
+    """How the app is installed: "deb", "rpm", "aur", "binary" or None."""
     exe = exe or exe_path()
     if platform.machine().lower() not in ("x86_64", "amd64"):
         return None  # releases ship amd64 only
     if shutil.which("pacman") and _run_quiet(["pacman", "-Qo", str(exe)]):
-        return None  # AUR install, updated by its own package manager
+        return "aur" if aur_update_cmd(exe) else None
 
     can_elevate = _can_elevate()
     if shutil.which("dpkg-query") and _run_quiet(["dpkg-query", "-S", str(exe)]):
@@ -122,6 +153,21 @@ def _run_install(cmd: List[str], log: Optional[logging.Logger] = None) -> Option
         return None
     err = (proc.stderr or proc.stdout or b"").decode("utf-8", "replace").strip()
     return err[-500:] or "exit code {0}".format(proc.returncode)
+
+
+def apply_aur_update(log: Optional[logging.Logger] = None) -> Optional[str]:
+    """Update the AUR package.
+
+    Returns:
+        Error text, or None on success.
+    """
+    cmd = aur_update_cmd(exe_path())
+    if not cmd:
+        return "no update available in AUR"
+    try:
+        return _run_install(cmd, log=log)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
 
 
 def apply_update(
