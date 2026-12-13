@@ -521,42 +521,32 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
         except (asyncio.CancelledError, Exception):
             pass
 
-    serve_task = stop_task = watchdog_task = None
+    async def _listener_watchdog(server):
+        while True:
+            await asyncio.sleep(LISTENER_CHECK_INTERVAL)
+            socks = server.sockets
+            if not socks or all(s.fileno() < 0 for s in socks):
+                return
+
+    watchdog_task = None
+    stop_task = asyncio.create_task(stop_event.wait()) if stop_event else None
     try:
         while True:
-            serve_task = asyncio.create_task(server.serve_forever())
-            stop_task = (asyncio.create_task(stop_event.wait())
-                         if stop_event else None)
+            if stop_task is None:
+                await _listener_watchdog(server)
+            else:
+                watchdog_task = asyncio.create_task(_listener_watchdog(server))
+                done, _ = await asyncio.wait(
+                    (watchdog_task, stop_task), return_when=asyncio.FIRST_COMPLETED)
+                if stop_task in done:
+                    break
+                watchdog_task.result()
 
-            async def _listener_watchdog():
-                while True:
-                    await asyncio.sleep(LISTENER_CHECK_INTERVAL)
-                    socks = server.sockets
-                    if not socks or all(s.fileno() < 0 for s in socks):
-                        return
-
-            watchdog_task = asyncio.create_task(_listener_watchdog())
-            waiters = [serve_task, watchdog_task]
-            if stop_task is not None:
-                waiters.append(stop_task)
-
-            done, _ = await asyncio.wait(
-                waiters, return_when=asyncio.FIRST_COMPLETED)
-
-            if stop_task is not None and stop_task in done:
-                break
-
-            await _quiet_cancel(watchdog_task)
-            await _quiet_cancel(serve_task)
-            if stop_task is not None:
-                await _quiet_cancel(stop_task)
             log.warning(
                 "Listening socket died, restarting server")
+            # create_server() starts accepting immediately. Close the old
+            # listener without waiting for its accepted clients to disconnect.
             server.close()
-            try:
-                await server.wait_closed()
-            except Exception:
-                pass
             await asyncio.sleep(LISTENER_RESTART_DELAY)
             try:
                 server = await loop.create_server(
@@ -586,7 +576,7 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
                 if writer.transport.get_write_buffer_size():
                     abort_transport(writer.transport)
             await asyncio.gather(*clients, return_exceptions=True)
-        for task in (serve_task, watchdog_task, stop_task):
+        for task in (watchdog_task, stop_task):
             if task is not None:
                 await _quiet_cancel(task)
         await server.wait_closed()
