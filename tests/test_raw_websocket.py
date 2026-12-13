@@ -439,5 +439,38 @@ class CfDomainTimeoutTest(unittest.IsolatedAsyncioTestCase):
             connect.assert_awaited_once_with('a', 'a', path='/apiws', secure=True, timeout=3.0)
 
 
+    async def test_immediate_connect_error_pauses_domain_until_it_expires(self):
+        clock = Mock()
+        clock.now = 1000.0
+        clock.monotonic = lambda: clock.now
+        ws = object()
+        with patch.object(cf_websocket, 'time', clock), \
+                patch.object(RawWebSocket, 'connect',
+                             side_effect=[OSError(22, 'duplicate name'), ws]) as dial:
+            self.assertIsNone(await self.connect('dead.example', secure=False))
+            self.assertIsNone(await self.connect('dead.example', secure=False))
+            self.assertEqual(dial.await_count, 1)
+
+            clock.now += cf_websocket.CF_ERROR_COOLDOWN + 0.001
+            self.assertEqual(
+                (await self.connect('dead.example', secure=False))[1],
+                'dead.example')
+            self.assertEqual(dial.await_count, 2)
+        self.assertNotIn(('dead.example', False), cf_websocket._cf_timeout_until)
+
+    async def test_immediate_error_pauses_only_the_failing_mode(self):
+        clock = Mock()
+        clock.now = 0.0
+        clock.monotonic = lambda: clock.now
+        with patch.object(cf_websocket, 'time', clock), \
+                patch.object(RawWebSocket, 'connect',
+                             side_effect=OSError(10061, 'connection refused')) as dial:
+            await self.connect('dead.example', secure=False)
+        self.assertIn(('dead.example', False), cf_websocket._cf_timeout_until)
+        self.assertNotIn(('dead.example', True), cf_websocket._cf_timeout_until)
+        self.assertEqual([call.kwargs['secure'] for call in dial.await_args_list],
+                         [False])
+
+
 if __name__ == '__main__':
     unittest.main()
