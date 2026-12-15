@@ -336,5 +336,43 @@ class ProxyLifecycleTest(unittest.TestCase):
         self.assertIs(tray_common._proxy_thread, self.created[-1])
 
 
+class CtkCopyTextTest(unittest.TestCase):
+    def test_no_ctk_root_means_no_copy(self):
+        with mock.patch.object(tray_common, 'ensure_ctk_thread', return_value=False):
+            self.assertFalse(tray_common.ctk_copy_text(object(), 'link'))
+
+    def test_copy_runs_on_live_root(self):
+        root = mock.Mock()
+        root.after.side_effect = lambda _delay, fn: fn()
+        with mock.patch.object(tray_common, 'ensure_ctk_thread', return_value=True), \
+                mock.patch.object(tray_common, '_ctk_root', root):
+            self.assertTrue(tray_common.ctk_copy_text(object(), 'link'))
+        calls = [c for c in root.method_calls
+                 if c[0] in ('selection_clear', 'clipboard_clear', 'clipboard_append')]
+        self.assertEqual(calls, [
+            mock.call.selection_clear(selection='CLIPBOARD'),
+            mock.call.clipboard_clear(),
+            mock.call.clipboard_append('link'),
+        ])
+
+    def test_each_copy_replaces_the_previous_text(self):
+        root = mock.Mock()
+        root.after.side_effect = lambda _delay, fn: fn()
+        with mock.patch.object(tray_common, 'ensure_ctk_thread', return_value=True), \
+                mock.patch.object(tray_common, '_ctk_root', root):
+            self.assertTrue(tray_common.ctk_copy_text(object(), 'one'))
+            self.assertTrue(tray_common.ctk_copy_text(object(), 'two'))
+        self.assertEqual(root.clipboard_append.call_args_list,
+                         [mock.call('one'), mock.call('two')])
+
+    def test_copy_reports_root_errors(self):
+        root = mock.Mock()
+        root.after.side_effect = lambda _delay, fn: fn()
+        root.clipboard_append.side_effect = RuntimeError('dead root')
+        with mock.patch.object(tray_common, 'ensure_ctk_thread', return_value=True), \
+                mock.patch.object(tray_common, '_ctk_root', root):
+            self.assertFalse(tray_common.ctk_copy_text(object(), 'link'))
+
+
 if __name__ == '__main__':
     unittest.main()

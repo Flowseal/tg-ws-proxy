@@ -1,25 +1,28 @@
 from __future__ import annotations
 
+import base64
+import io
 import os
 import subprocess
 import sys
 import threading
 import time
+import tkinter as tk
 import webbrowser
 from typing import Optional
 
 import customtkinter as ctk
 import pyperclip
 import pystray
-from PIL import Image, ImageTk
+from PIL import Image
 
 from proxy import __version__, get_link_host
 
 from utils.tray_common import (
     APP_NAME, DEFAULT_CONFIG, FIRST_RUN_MARKER, IS_FROZEN, LOG_FILE,
     acquire_lock, bootstrap, check_ipv6_warning, check_update_async,
-    ctk_run_dialog, ensure_ctk_thread, ensure_dirs, load_config, load_icon,
-    log, quit_ctk, release_lock, restart_proxy,
+    ctk_copy_text, ctk_run_dialog, ensure_ctk_thread, ensure_dirs,
+    load_config, load_icon, log, quit_ctk, release_lock, restart_proxy,
     save_config, start_proxy, stop_proxy, tg_proxy_url,
 )
 from ui.ctk_tray_ui import (
@@ -48,6 +51,7 @@ def _msgbox(kind: str, text: str, title: str, **kw):
 
     root = _tk.Tk()
     root.withdraw()
+    _apply_window_icon(root)
     try:
         root.attributes("-topmost", True)
     except Exception:
@@ -71,9 +75,27 @@ def _ask_yes_no(text: str, title: Optional[str] = None) -> bool:
 
 def _apply_window_icon(root) -> None:
     icon_img = load_icon()
-    if icon_img:
-        root._ctk_icon_photo = ImageTk.PhotoImage(icon_img.resize((64, 64)))
-        root.iconphoto(False, root._ctk_icon_photo)
+    if not icon_img:
+        return
+    buf = io.BytesIO()
+    icon_img.resize((64, 64)).save(buf, format="PNG")
+    # Tk decodes the PNG itself, so the frozen build doesn't need PIL._imagingtk.
+    # iconphoto is X11/XWayland; native Wayland takes the icon from .desktop/app_id
+    photo = tk.PhotoImage(
+        master=root, data=base64.b64encode(buf.getvalue()).decode("ascii"))
+    root._ctk_icon_photo = photo
+    root.iconphoto(True, photo)
+
+
+def _copy_to_clipboard(text: str) -> None:
+    try:
+        pyperclip.copy(text)
+        return
+    except Exception as exc:
+        pyperclip_error = exc
+        log.info("pyperclip has no clipboard backend (%s), trying Tk", exc)
+    if not ctk_copy_text(ctk, text, _config.get("appearance", "auto")):
+        raise pyperclip_error
 
 
 # tray callbacks
@@ -83,7 +105,7 @@ def _on_open_in_telegram(icon=None, item=None) -> None:
     url = tg_proxy_url(_config)
     log.info("Copying %s", url)
     try:
-        pyperclip.copy(url)
+        _copy_to_clipboard(url)
         _show_info(t("dialog.copy_ok", url=url))
     except Exception as exc:
         log.error("Clipboard copy failed: %s", exc)
@@ -94,7 +116,7 @@ def _on_copy_link(icon=None, item=None) -> None:
     url = tg_proxy_url(_config)
     log.info("Copying link: %s", url)
     try:
-        pyperclip.copy(url)
+        _copy_to_clipboard(url)
     except Exception as exc:
         log.error("Clipboard copy failed: %s", exc)
         _show_error(t("dialog.copy_fail", error=exc))
