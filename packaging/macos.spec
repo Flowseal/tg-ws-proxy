@@ -1,3 +1,4 @@
+import re
 import sys
 import os
 
@@ -10,6 +11,15 @@ ctk_path = os.path.dirname(customtkinter.__file__)
 certifi_datas = collect_data_files('certifi')
 
 _i18n_path = os.path.join(os.path.dirname(SPEC), os.pardir, 'ui', 'i18n')
+
+# proxy/__init__.py is the single source of the app version (hatch reads it too)
+_version_source = os.path.join(os.path.dirname(SPEC), os.pardir, 'proxy', '__init__.py')
+with open(_version_source, encoding='utf-8') as _version_file:
+    _version_match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']',
+                               _version_file.read(), re.MULTILINE)
+if _version_match is None:
+    raise SystemExit(f'Cannot read __version__ from {_version_source}')
+APP_VERSION = _version_match.group(1)
 
 a = Analysis(
     [os.path.join(os.path.dirname(SPEC), os.pardir, 'macos.py')],
@@ -96,8 +106,8 @@ app = BUNDLE(
     info_plist={
         'CFBundleName': 'TG WS Proxy',
         'CFBundleDisplayName': 'TG WS Proxy',
-        'CFBundleShortVersionString': '1.0.0',
-        'CFBundleVersion': '1.0.0',
+        'CFBundleShortVersionString': APP_VERSION,
+        'CFBundleVersion': APP_VERSION,
         'LSMinimumSystemVersion': '10.15',
         'LSUIElement': True,
         'NSHighResolutionCapable': True,
