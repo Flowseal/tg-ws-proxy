@@ -30,6 +30,7 @@ a = Analysis(
         'h2',
         'pystray._appindicator',
         'PIL._tkinter_finder',
+        'PIL._imagingtk',
         'customtkinter',
         'cryptography.hazmat.primitives.ciphers',
         'cryptography.hazmat.primitives.ciphers.algorithms',
@@ -56,7 +57,6 @@ a = Analysis(
     excludes=[
         'PIL._avif',
         'PIL._webp',
-        'PIL._imagingtk',
     ],
     noarchive=False,
     cipher=block_cipher,
@@ -86,7 +86,7 @@ if _missing:
     raise RuntimeError('Incomplete Linux GI bundle: ' + ', '.join(sorted(_missing)))
 
 _PIL_EXCLUDE_PYDS = {
-    '_avif', '_webp', '_imagingtk',
+    '_avif', '_webp',
     'FpxImagePlugin', 'MicImagePlugin',
 }
 a.binaries = [

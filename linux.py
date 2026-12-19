@@ -5,11 +5,11 @@ import subprocess
 import sys
 import threading
 import time
-import webbrowser
 from typing import Optional
 
 import customtkinter as ctk
 import pyperclip
+os.environ.setdefault("PYSTRAY_BACKEND", "appindicator")
 import pystray
 from PIL import Image, ImageTk
 
@@ -110,15 +110,18 @@ def _on_edit_config(icon=None, item=None) -> None:
     threading.Thread(target=_edit_config_dialog, daemon=True).start()
 
 
+def _xdg_open(target: str) -> None:
+    subprocess.Popen(
+        ["xdg-open", target], env=relaunch_env(),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL, start_new_session=True,
+    )
+
+
 def _on_open_logs(icon=None, item=None) -> None:
     log.info("Opening log file: %s", LOG_FILE)
     if LOG_FILE.exists():
-        env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME")}
-        subprocess.Popen(
-            ["xdg-open", str(LOG_FILE)], env=env,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL, start_new_session=True,
-        )
+        _xdg_open(str(LOG_FILE))
     else:
         _show_info(t("dialog.log_not_found"))
 
@@ -262,7 +265,7 @@ def _trigger_update_flow(icon=None, item=None) -> None:
             page_url = st["html_url"] or RELEASES_PAGE_URL
             if not asset:
                 if _ask_yes_no(t("update.ask_open", version=st["latest"]), t("app.update_title")):
-                    webbrowser.open(page_url)
+                    _xdg_open(page_url)
                 return
 
             if _ask_yes_no(t("update.ask_install", version=st["latest"]), t("app.update_title")):
@@ -288,7 +291,7 @@ def _install_update(kind: str, asset: dict, page_url: str) -> None:
 
     log.error("Update failed: %s", err)
     if _ask_yes_no(t("update.install_fail", error=err), t("app.update_title")):
-        webbrowser.open(page_url)
+        _xdg_open(page_url)
 
 
 # tray menu
@@ -366,6 +369,7 @@ def _smoke_test() -> None:
     icon = pystray.Icon('tg-ws-proxy-smoke-test', Image.new('RGB', (16, 16)))
     root = ctk.CTk()
     root.withdraw()
+    _apply_window_icon(root)
     root.update_idletasks()
     root.destroy()
 
