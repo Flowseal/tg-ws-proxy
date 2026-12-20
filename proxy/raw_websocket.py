@@ -80,6 +80,17 @@ def set_sock_opts(transport, buffer_size):
         sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
     except (OSError, AttributeError):
         pass
+
+    try:
+        sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE, 1)
+        if hasattr(_socket, 'TCP_KEEPIDLE'):
+            sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_KEEPIDLE, 15)
+        if hasattr(_socket, 'TCP_KEEPINTVL'):
+            sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_KEEPINTVL, 5)
+        if hasattr(_socket, 'TCP_KEEPCNT'):
+            sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_KEEPCNT, 3)
+    except (OSError, AttributeError):
+        pass
     
     try:
         sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_RCVBUF, buffer_size)
@@ -123,7 +134,7 @@ class RawWebSocket:
         writer = None
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port, **tls_options),
+                asyncio.open_connection(host, port, happy_eyeballs_delay=0.25, **tls_options),
                 timeout=min(timeout, 10),
             )
             set_sock_opts(writer.transport, proxy_config.buffer_size)

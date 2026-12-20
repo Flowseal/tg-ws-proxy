@@ -5,11 +5,12 @@ import subprocess
 import sys
 import threading
 import time
-import webbrowser
+from pathlib import Path
 from typing import Optional
 
 import customtkinter as ctk
 import pyperclip
+os.environ.setdefault("PYSTRAY_BACKEND", "appindicator")
 import pystray
 from PIL import Image, ImageTk
 
@@ -76,18 +77,51 @@ def _apply_window_icon(root) -> None:
         root.iconphoto(False, root._ctk_icon_photo)
 
 
+
+AUTOSTART_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "autostart"
+AUTOSTART_FILE = AUTOSTART_DIR / "tg-ws-proxy.desktop"
+
+
+def _get_autostart() -> bool:
+    return AUTOSTART_FILE.exists()
+
+
+def _set_autostart(enabled: bool) -> None:
+    try:
+        if enabled:
+            AUTOSTART_DIR.mkdir(parents=True, exist_ok=True)
+            exec_cmd = sys.executable if IS_FROZEN else f"{sys.executable} {os.path.abspath(__file__)}"
+            AUTOSTART_FILE.write_text(
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                "Name=TG WS Proxy\n"
+                "Comment=Local MTProto WebSocket Proxy\n"
+                f"Exec={exec_cmd}\n"
+                "Terminal=false\n"
+                "Categories=Network;\n",
+                encoding="utf-8",
+            )
+        else:
+            AUTOSTART_FILE.unlink(missing_ok=True)
+    except OSError as exc:
+        log.error("Failed to update autostart entry: %s", exc)
+
+
 # tray callbacks
 
 
 def _on_open_in_telegram(icon=None, item=None) -> None:
     url = tg_proxy_url(_config)
-    log.info("Copying %s", url)
+    log.info("Opening in Telegram: %s", url)
     try:
         pyperclip.copy(url)
-        _show_info(t("dialog.copy_ok", url=url))
+    except Exception:
+        pass
+    try:
+        _xdg_open(url)
     except Exception as exc:
-        log.error("Clipboard copy failed: %s", exc)
-        _show_error(t("dialog.copy_fail", error=exc))
+        log.error("Failed to open Telegram URI: %s", exc)
+        _show_info(t("dialog.copy_ok", url=url))
 
 
 def _on_copy_link(icon=None, item=None) -> None:
@@ -110,15 +144,18 @@ def _on_edit_config(icon=None, item=None) -> None:
     threading.Thread(target=_edit_config_dialog, daemon=True).start()
 
 
+def _xdg_open(target: str) -> None:
+    subprocess.Popen(
+        ["xdg-open", target], env=relaunch_env(),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL, start_new_session=True,
+    )
+
+
 def _on_open_logs(icon=None, item=None) -> None:
     log.info("Opening log file: %s", LOG_FILE)
     if LOG_FILE.exists():
-        env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME")}
-        subprocess.Popen(
-            ["xdg-open", str(LOG_FILE)], env=env,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL, start_new_session=True,
-        )
+        _xdg_open(str(LOG_FILE))
     else:
         _show_info(t("dialog.log_not_found"))
 
@@ -163,7 +200,8 @@ def _edit_config_dialog() -> None:
 
         widgets = install_tray_config_form(
             ctk, scroll, theme, cfg, DEFAULT_CONFIG,
-            show_autostart=False,
+            show_autostart=True,
+            autostart_value=_get_autostart(),
             on_update_click=_trigger_update_flow,
         )
 
@@ -171,9 +209,14 @@ def _edit_config_dialog() -> None:
             root.destroy()
             done.set()
 
+        def _persist_with_autostart(new_cfg: dict) -> None:
+            save_config(new_cfg)
+            if widgets.autostart_var is not None:
+                _set_autostart(bool(widgets.autostart_var.get()))
+
         dialog = SettingsDialog(
             ctk=ctk, root=root, widgets=widgets, config=_config,
-            defaults=DEFAULT_CONFIG, persist=save_config,
+            defaults=DEFAULT_CONFIG, persist=_persist_with_autostart,
             refresh_menu=_refresh_tray_menu, finish=_finish,
             restart=lambda config: restart_proxy(config, _show_error),
         )
@@ -262,7 +305,7 @@ def _trigger_update_flow(icon=None, item=None) -> None:
             page_url = st["html_url"] or RELEASES_PAGE_URL
             if not asset:
                 if _ask_yes_no(t("update.ask_open", version=st["latest"]), t("app.update_title")):
-                    webbrowser.open(page_url)
+                    _xdg_open(page_url)
                 return
 
             if _ask_yes_no(t("update.ask_install", version=st["latest"]), t("app.update_title")):
@@ -288,7 +331,7 @@ def _install_update(kind: str, asset: dict, page_url: str) -> None:
 
     log.error("Update failed: %s", err)
     if _ask_yes_no(t("update.install_fail", error=err), t("app.update_title")):
-        webbrowser.open(page_url)
+        _xdg_open(page_url)
 
 
 # tray menu
@@ -366,6 +409,7 @@ def _smoke_test() -> None:
     icon = pystray.Icon('tg-ws-proxy-smoke-test', Image.new('RGB', (16, 16)))
     root = ctk.CTk()
     root.withdraw()
+    _apply_window_icon(root)
     root.update_idletasks()
     root.destroy()
 
