@@ -4,6 +4,14 @@ An alternative, free connection method is proxying through Cloudflare, which can
   
 The proxy restores access to content that previously wouldn't load (reactions, certain stickers). If you are using a non-Premium account and photos/videos still fail to load, leave only `4:149.154.167.220` in the `DC → IP` block. If the CF proxy works, media will start loading again.
 
+## Troubleshooting built-in CF proxy (`TimeoutError` / `HTTP 0: empty response`)
+
+Built-in CF proxy domains use the `.co.uk` zone behind Cloudflare. DPI may drop TLS (port 443) handshakes to these domains, while enabling **Disable TLS for CF proxy & CF worker** (`--no-secure`, port 80) can fail with `WsHandshakeError('HTTP 0: empty response')` and also disables HTTP/2 media multiplexing.
+
+If you use [zapret](https://github.com/Flowseal/zapret-discord-youtube/):
+1. Add `co.uk` to `lists/list-general-user.txt` and **restart `zapret`** (the service or script).
+2. In `TgWsProxy` settings, make sure **Disable TLS for CF proxy & CF worker** (`no_secure`) is **unchecked**, then restart the proxy.
+
 ## Why should I set up my own domain?
 
 Cloudflare limits the number of simultaneous WebSocket (WS) connections. The default domain could stop working at any moment.
