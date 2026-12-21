@@ -42,7 +42,7 @@ for line in log :
         if secret_false >= 10:
             print(str(path_answer + "/wrong_secret.md"))
             break
-    elif "TimeoutError" in line: 
+    elif "TimeoutError" in line or "HTTP 0: empty response" in line:
         timeouterror += 1 
         if timeouterror >= 20:
             if cfproxy_end is False:
