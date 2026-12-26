@@ -25,6 +25,8 @@
 
 **Локальный MTProto-прокси** для Telegram Desktop, который **ускоряет работу Telegram**, перенаправляя трафик через WebSocket-соединения. Данные передаются в том же зашифрованном виде, а для работы не нужны сторонние серверы.
 
+**ВНИМАНИЕ.** MTProto-прокси предназначен для проксирования сообщений, медиафайлов и другого TCP-трафика в Telegram, однако он не поддерживает аудио и видеозвонки.
+
 <picture>
   <source srcset="../images/preview-dark.png" media="(prefers-color-scheme: dark)">
   <img src="../images/preview-white.png">
