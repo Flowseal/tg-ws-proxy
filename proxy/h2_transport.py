@@ -21,6 +21,28 @@ from .utils import create_ssl_context
 STREAM_RECEIVE_WINDOW = 256 * 1024
 CONNECTION_RECEIVE_WINDOW = 4 * 1024 * 1024
 IO_BATCH_SIZE = 64 * 1024
+MAX_CONNECTION_STREAMS = 9000
+
+
+class _ConnectionDraining(Exception):
+    """Raised before a stream ID is allocated when a connection is draining."""
+
+
+class _UnprocessedStreamError(httpx.RemoteProtocolError):
+    """Graceful GOAWAY rejected a stream with stream_id > last_stream_id."""
+
+
+class _DrainableH2Connection(H2Connection):
+    """Keep streams <= last_stream_id alive after a graceful GOAWAY (NO_ERROR)."""
+
+    def _receive_goaway_frame(self, frame):
+        if frame.error_code == ErrorCodes.NO_ERROR:
+            event = ConnectionTerminated()
+            event.error_code = ErrorCodes.NO_ERROR
+            event.last_stream_id = frame.last_stream_id
+            event.additional_data = frame.additional_data or None
+            return [], [event]
+        return super()._receive_goaway_frame(frame)
 
 
 @lru_cache(maxsize=1)
@@ -84,23 +106,41 @@ class _ResponseStream(httpx.AsyncByteStream):
 
 
 class _Connection:
-    def __init__(self, reader, writer, max_streams, write_timeout):
+    def __init__(self, reader, writer, max_streams, write_timeout,
+                 max_total_streams=MAX_CONNECTION_STREAMS):
         self.reader, self.writer = reader, writer
         self.max_streams = max_streams
+        self.max_total_streams = max_total_streams
         self.write_timeout = write_timeout
-        self.h2 = H2Connection(config=H2Configuration(client_side=True))
+        self.h2 = _DrainableH2Connection(config=H2Configuration(client_side=True))
         self.h2.local_settings = Settings(
             client=True, initial_values={SettingCodes.ENABLE_PUSH: 0,
                                          SettingCodes.INITIAL_WINDOW_SIZE: STREAM_RECEIVE_WINDOW})
         self.streams = {}
+        self.streams_opened = 0
         self.changed = asyncio.Event()
         self.write_lock = asyncio.Lock()
         self.settings_received = False
+        self.draining = False
+        self.goaway_error = None
+        self.goaway_last_stream_id = None
         self.error = None
         self.h2.initiate_connection()
         self.h2.increment_flow_control_window(CONNECTION_RECEIVE_WINDOW - 65535)
         self.flush()
         self.reader_task = asyncio.create_task(self.read_loop())
+
+    @property
+    def accepting_streams(self):
+        return self.error is None and not self.draining
+
+    def _finish_drain(self):
+        if self.error is None and self.draining and not self.streams:
+            self.error = httpx.ReadError('H2 connection drained')
+            self.changed.set()
+            self.writer.close()
+            if asyncio.current_task() is not self.reader_task:
+                self.reader_task.cancel()
 
     def get_extra_info(self, name):
         return self.writer.get_extra_info(name)
@@ -140,9 +180,17 @@ class _Connection:
             while self.error is None:
                 data = await self.reader.read(IO_BATCH_SIZE)
                 if not data:
+                    if self.draining and not self.streams:
+                        self._finish_drain()
+                        return
+                    if self.goaway_error is not None:
+                        raise self.goaway_error
                     raise httpx.ReadError('H2 peer closed the connection')
                 events = self.h2.receive_data(data)
-                terminated = any(isinstance(e, ConnectionTerminated) for e in events)
+                terminated = any(
+                    isinstance(e, ConnectionTerminated) and e.error_code != ErrorCodes.NO_ERROR
+                    for e in events
+                )
                 connection_credit = 0
                 for event in events:
                     if isinstance(event, RemoteSettingsChanged):
@@ -151,8 +199,22 @@ class _Connection:
                     elif isinstance(event, WindowUpdated):
                         self.changed.set()
                     elif isinstance(event, ConnectionTerminated):
-                        raise httpx.RemoteProtocolError('H2 GOAWAY error=%s last_stream=%s' % (
-                            event.error_code, event.last_stream_id))
+                        goaway_error = httpx.RemoteProtocolError(
+                            'H2 GOAWAY error=%s last_stream=%s' % (
+                                event.error_code, event.last_stream_id))
+                        if event.error_code != ErrorCodes.NO_ERROR:
+                            raise goaway_error
+                        self.draining = True
+                        self.goaway_error = goaway_error
+                        if (self.goaway_last_stream_id is None
+                                or event.last_stream_id < self.goaway_last_stream_id):
+                            self.goaway_last_stream_id = event.last_stream_id
+                        for sid, stream in list(self.streams.items()):
+                            if (sid > self.goaway_last_stream_id
+                                    and not stream.ended and stream.error is None):
+                                stream.error = _UnprocessedStreamError(str(goaway_error))
+                                stream.changed.set()
+                        self.changed.set()
                     else:
                         stream = self.streams.get(getattr(event, 'stream_id', None))
                         if isinstance(event, DataReceived):
@@ -180,6 +242,9 @@ class _Connection:
                     self.h2.increment_flow_control_window(connection_credit)
                 if self.flush():
                     await self.drain()
+                if self.draining and not self.streams:
+                    self._finish_drain()
+                    return
         except asyncio.CancelledError:
             self.fail(httpx.ReadError('H2 reader stopped'))
             raise
@@ -197,11 +262,18 @@ class _Connection:
         while True:
             self.changed.clear()
             self.check_error()
+            if self.draining:
+                raise _ConnectionDraining()
             if self.settings_received and len(self.streams) < min(
                     self.max_streams, self.h2.remote_settings.max_concurrent_streams):
                 stream_id = self.h2.get_next_available_stream_id()
                 stream = _ResponseStream(self, stream_id, timeouts.get('read'))
                 self.streams[stream_id] = stream
+                self.streams_opened += 1
+                if ((self.max_total_streams and self.streams_opened >= self.max_total_streams)
+                        or stream_id >= 2**31 - 3):
+                    self.draining = True
+                    self.changed.set()
                 return stream
             remaining = None if deadline is None else max(0, deadline - time.monotonic())
             try:
@@ -231,6 +303,8 @@ class _Connection:
                     offset = frame_end
                 self.flush()
                 await self.drain()
+        self.check_error()
+        stream.check_error()
         self.h2.end_stream(stream.stream_id)
         self.flush()
         await self.drain()
@@ -288,7 +362,11 @@ class _Connection:
 
     def release(self, stream):
         self.streams.pop(stream.stream_id, None)
-        if self.error is None:
+        rejected_by_goaway = (
+            self.goaway_last_stream_id is not None
+            and stream.stream_id > self.goaway_last_stream_id
+        )
+        if self.error is None and not rejected_by_goaway:
             try:
                 self.h2.reset_stream(stream.stream_id, ErrorCodes.CANCEL)
                 self.flush()
@@ -296,6 +374,8 @@ class _Connection:
                 pass
             except OSError as exc:
                 self.fail(httpx.WriteError(str(exc)))
+        if self.draining and not self.streams:
+            self._finish_drain()
         self.changed.set()
 
     async def aclose(self):
@@ -309,58 +389,89 @@ class _Connection:
 
 
 class H2Transport(httpx.AsyncBaseTransport):
-    def __init__(self, ssl_context=None, max_streams=64):
+    def __init__(self, ssl_context=None, max_streams=64,
+                 max_total_streams=MAX_CONNECTION_STREAMS):
         if ssl_context is None:
             self.ssl_context = _default_ssl_context()
         else:
             self.ssl_context = ssl_context
             self.ssl_context.set_alpn_protocols(['h2'])
         self.max_streams = max_streams
+        self.max_total_streams = max_total_streams
         self.connection = None
+        self.draining_connections = set()
         self.origin = None
         self.connect_lock = asyncio.Lock()
         self.closed = False
+
+    async def _retire_connection(self, connection):
+        if connection.error is None and connection.streams:
+            self.draining_connections.add(connection)
+            connection.reader_task.add_done_callback(
+                lambda _task, conn=connection: self.draining_connections.discard(conn)
+            )
+        else:
+            await connection.aclose()
 
     async def handle_async_request(self, request):
         origin = (request.url.host, request.url.port or 443)
         if request.url.scheme != 'https' or self.origin not in (None, origin):
             raise httpx.UnsupportedProtocol('CF H2 transport requires a single HTTPS origin')
-        async with self.connect_lock:
-            if self.closed:
-                raise httpx.ConnectError('H2 transport closed')
-            self.origin = origin
-            if self.connection is None or self.connection.error is not None:
-                if self.connection is not None:
-                    await self.connection.aclose()
-                timeouts = request.extensions.get('timeout', {})
-                trace = request.extensions.get('trace')
-                if trace:
-                    await trace('connection.connect_tcp.started', {})
-                writer = None
-                try:
-                    reader, writer = await asyncio.wait_for(asyncio.open_connection(
-                        *origin, ssl=self.ssl_context, server_hostname=origin[0]),
-                        timeouts.get('connect'))
-                    if writer.get_extra_info('ssl_object').selected_alpn_protocol() != 'h2':
-                        raise httpx.RemoteProtocolError('CF origin did not negotiate h2')
-                    self.connection = _Connection(reader, writer, self.max_streams, timeouts.get('write'))
-                    if trace:
-                        await trace('connection.start_tls.complete', {'return_value': self.connection})
-                except BaseException as exc:
+        retried_unprocessed = False
+        while True:
+            async with self.connect_lock:
+                if self.closed:
+                    raise httpx.ConnectError('H2 transport closed')
+                self.origin = origin
+                if self.connection is None or not self.connection.accepting_streams:
                     if self.connection is not None:
-                        self.connection.fail(httpx.ConnectError('H2 connection setup interrupted'))
-                    if writer is not None:
-                        writer.close()
-                    if isinstance(exc, asyncio.TimeoutError):
-                        raise httpx.ConnectTimeout('H2 TLS connect timed out') from exc
-                    if isinstance(exc, OSError):
-                        raise httpx.ConnectError(str(exc)) from exc
-                    raise
-            connection = self.connection
-        return await connection.request(request)
+                        await self._retire_connection(self.connection)
+                        self.connection = None
+                    timeouts = request.extensions.get('timeout', {})
+                    trace = request.extensions.get('trace')
+                    if trace:
+                        await trace('connection.connect_tcp.started', {})
+                    writer = None
+                    try:
+                        reader, writer = await asyncio.wait_for(asyncio.open_connection(
+                            *origin, ssl=self.ssl_context, server_hostname=origin[0]),
+                            timeouts.get('connect'))
+                        if writer.get_extra_info('ssl_object').selected_alpn_protocol() != 'h2':
+                            raise httpx.RemoteProtocolError('CF origin did not negotiate h2')
+                        self.connection = _Connection(
+                            reader, writer, self.max_streams, timeouts.get('write'),
+                            max_total_streams=self.max_total_streams)
+                        if trace:
+                            await trace('connection.start_tls.complete',
+                                        {'return_value': self.connection})
+                    except BaseException as exc:
+                        if self.connection is not None:
+                            self.connection.fail(httpx.ConnectError('H2 connection setup interrupted'))
+                        if writer is not None:
+                            writer.close()
+                        if isinstance(exc, asyncio.TimeoutError):
+                            raise httpx.ConnectTimeout('H2 TLS connect timed out') from exc
+                        if isinstance(exc, OSError):
+                            raise httpx.ConnectError(str(exc)) from exc
+                        raise
+                connection = self.connection
+            try:
+                return await connection.request(request)
+            except _ConnectionDraining:
+                continue
+            except _UnprocessedStreamError:
+                if not retried_unprocessed and isinstance(request.stream, httpx.ByteStream):
+                    retried_unprocessed = True
+                    continue
+                raise
 
     async def aclose(self):
         self.closed = True
         async with self.connect_lock:
+            connections = list(self.draining_connections)
+            self.draining_connections.clear()
             if self.connection is not None:
-                await self.connection.aclose()
+                connections.append(self.connection)
+                self.connection = None
+        if connections:
+            await asyncio.gather(*(conn.aclose() for conn in connections))
