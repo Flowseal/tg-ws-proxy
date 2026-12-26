@@ -16,8 +16,10 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from h2.config import H2Configuration
 from h2.connection import H2Connection
+from h2.errors import ErrorCodes
 from h2.events import DataReceived, RequestReceived, StreamEnded, StreamReset
 from h2.settings import SettingCodes
+from hyperframe.frame import GoAwayFrame
 
 from proxy.h2_transport import H2Transport, STREAM_RECEIVE_WINDOW, _Connection
 from proxy.cf_h2 import _HttpChannel, _HttpLane, bridge_h2
@@ -1123,7 +1125,7 @@ class H2WireTest(unittest.IsolatedAsyncioTestCase):
     async def test_goaway_fails_pending_without_replaying_and_reconnects(self):
         task, request = await self.post()
         conn, _, _ = request
-        conn.h2.close_connection(error_code=0)
+        conn.h2.close_connection(error_code=ErrorCodes.INTERNAL_ERROR)
         self.flush(conn)
         with self.assertRaisesRegex(httpx.RemoteProtocolError, 'GOAWAY'):
             await task
@@ -1132,6 +1134,88 @@ class H2WireTest(unittest.IsolatedAsyncioTestCase):
         self.respond(next_request)
         await next_task
         self.assertEqual(len(self.connections), 2)
+
+    async def test_graceful_goaway_drains_accepted_streams_and_opens_new_connection(self):
+        inflight, request1 = await self.post(b'a' * 40)
+        conn1, sid1, _ = request1
+        old_connection = self.transport.connection
+        conn1.writer.write(GoAwayFrame(0, last_stream_id=sid1, error_code=0).serialize())
+        await conn1.writer.drain()
+        while not old_connection.draining:
+            await asyncio.sleep(.001)
+        # New requests move to a fresh connection while stream 1 finishes draining.
+        next_task, request2 = await self.post(b'b' * 40)
+        self.assertIsNot(request2[0], conn1)
+        self.assertEqual(len(self.connections), 2)
+        self.respond(request2, b'2' * 40)
+        self.assertEqual(await asyncio.wait_for(next_task, 1), b'2' * 40)
+        self.assertFalse(inflight.done())
+        # Stream 1 (<= last_stream_id) still finishes cleanly on connection 1,
+        # including a multi-chunk response exercising flow control.
+        payload = b'1' * (128 * 1024)
+        self.respond(request1, payload)
+        self.assertEqual(await asyncio.wait_for(inflight, 1), payload)
+        await asyncio.sleep(.02)
+        self.assertTrue(old_connection.writer.is_closing())
+        self.assertFalse(old_connection.streams)
+
+    async def test_graceful_goaway_retries_unprocessed_streams_beyond_last_stream_id(self):
+        accepted, req1 = await self.post(b'a' * 40)
+        rejected, req2 = await self.post(b'b' * 40)
+        conn1, sid1, _ = req1
+        self.assertGreater(req2[1], sid1)
+        # Server accepts stream 1 (last_stream_id=sid1) and rejects stream 3.
+        conn1.writer.write(GoAwayFrame(0, last_stream_id=sid1, error_code=0).serialize())
+        await conn1.writer.drain()
+        # Unprocessed stream 3 is transparently retried on a new connection.
+        retried = await asyncio.wait_for(self.requests.get(), 1)
+        self.assertIsNot(retried[0], conn1)
+        self.assertEqual(retried[2], b'b' * 40)
+        self.respond(retried, b'r' * 40)
+        self.assertEqual(await asyncio.wait_for(rejected, 1), b'r' * 40)
+        # Accepted stream 1 was not replayed and completes on connection 1.
+        self.assertTrue(self.requests.empty())
+        self.respond(req1, b'o' * 40)
+        self.assertEqual(await asyncio.wait_for(accepted, 1), b'o' * 40)
+        self.assertEqual(len(self.connections), 2)
+
+    async def test_graceful_goaway_eof_fails_incomplete_stream_without_replaying(self):
+        inflight, request1 = await self.post(b'a' * 40)
+        conn1, sid1, _ = request1
+        conn1.writer.write(GoAwayFrame(0, last_stream_id=sid1, error_code=0).serialize())
+        await conn1.writer.drain()
+        conn1.writer.close()
+        with self.assertRaisesRegex(httpx.RemoteProtocolError, 'GOAWAY'):
+            await asyncio.wait_for(inflight, 1)
+        self.assertTrue(self.requests.empty())
+
+    async def test_proactive_rotation_drains_connection_before_stream_limit(self):
+        await self.lane.client.aclose()
+        self.transport = H2Transport(
+            ssl.create_default_context(cafile=str(self.cert_path)),
+            max_total_streams=2,
+        )
+        self.lane.client = httpx.AsyncClient(
+            transport=self.transport, trust_env=False, timeout=httpx.Timeout(2, read=1),
+        )
+        first, req1 = await self.post(b'1' * 40)
+        second, req2 = await self.post(b'2' * 40)
+        old_connection = self.transport.connection
+        self.assertIs(req1[0], req2[0])
+        # Third request exceeds max_total_streams=2 and rotates to a fresh connection
+        # while the first two streams drain on the old connection.
+        third, req3 = await self.post(b'3' * 40)
+        self.assertIsNot(req3[0], req1[0])
+        self.assertEqual(len(self.connections), 2)
+        self.respond(req3, b'c' * 40)
+        self.assertEqual(await asyncio.wait_for(third, 1), b'c' * 40)
+        self.respond(req1, b'a' * 40)
+        self.respond(req2, b'b' * 40)
+        self.assertEqual(await asyncio.wait_for(first, 1), b'a' * 40)
+        self.assertEqual(await asyncio.wait_for(second, 1), b'b' * 40)
+        await asyncio.sleep(.02)
+        self.assertTrue(old_connection.writer.is_closing())
+        self.assertFalse(old_connection.streams)
 
     async def test_close_stops_reader_and_wakes_pending_requests(self):
         task, _ = await self.post()
