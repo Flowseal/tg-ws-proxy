@@ -25,6 +25,8 @@
 
 **Local MTProto proxy** for Telegram Desktop that **speeds up Telegram**, redirecting traffic through WebSocket connections. Data is transmitted in the same encrypted form, and no external servers are needed.
 
+**WARNING.** MTProto-proxy is designed to proxy Telegram messages, media, and other TCP traffic, but it does not support audio and video calls.
+
 <picture>
   <source srcset="./images/preview-dark.png" media="(prefers-color-scheme: dark)">
   <img src="./images/preview-white.png">
