@@ -18,8 +18,10 @@ from h2.settings import SettingCodes, Settings
 
 from .utils import create_ssl_context
 
-STREAM_RECEIVE_WINDOW = 256 * 1024
-CONNECTION_RECEIVE_WINDOW = 4 * 1024 * 1024
+# Fit a full 1 MiB media part plus its MTProto envelope without waiting for
+# WINDOW_UPDATE. Keep the aggregate connection credit large enough for four.
+STREAM_RECEIVE_WINDOW = 1024 * 1024 + 4096
+CONNECTION_RECEIVE_WINDOW = 4 * STREAM_RECEIVE_WINDOW
 IO_BATCH_SIZE = 64 * 1024
 
 

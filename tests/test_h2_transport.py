@@ -461,15 +461,13 @@ class H2WireTest(unittest.IsolatedAsyncioTestCase):
                          + struct.pack('<I', 65576) + b'a' * 65536 + b'b' * 40)
 
     async def test_parallel_first_windows_do_not_wait_for_connection_credit(self):
-        first, request1 = await self.post()
-        second, request2 = await self.post()
-        self.respond(request1, b'a' * 65532)
-        self.respond(request2, b'b' * 65532)
-        # No event-loop yield between responses: the server has not received
-        # any WINDOW_UPDATE credit for either body yet.
-        self.assertFalse(request1[0].pending)
-        self.assertEqual(await first, b'a' * 65532)
-        self.assertEqual(await second, b'b' * 65532)
+        requests = [await self.post() for _ in range(4)]
+        bodies = [bytes([i]) * (1024 * 1024 + 168) for i in range(4)]
+        for (_, request), body in zip(requests, bodies):
+            self.respond(request, body)
+        # No event-loop yield: the peer hasn't received WINDOW_UPDATE credit.
+        self.assertFalse(requests[0][1][0].pending)
+        self.assertEqual(await asyncio.gather(*(task for task, _ in requests)), bodies)
 
     async def test_http_404_is_forwarded_while_other_native_channel_keeps_working(self):
         class Cipher:
@@ -654,9 +652,9 @@ class H2WireTest(unittest.IsolatedAsyncioTestCase):
             await server.wait_closed()
 
     async def test_file_chunk_fits_first_window_without_extra_network_round_trip(self):
-        # A 128 KiB file part plus its MTProto envelope must fit before any
+        # A 1 MiB file response plus its MTProto envelope must fit before any
         # WINDOW_UPDATE arrives. This matters even when the consumer is fast.
-        body = b'f' * (128 * 1024 + 168)
+        body = b'f' * (1024 * 1024 + 168)
         task, request = await self.post()
         self.respond(request, body)
         self.assertNotIn(request[1], list(request[0].pending))
@@ -1003,7 +1001,7 @@ class H2WireTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.transport.connection.streams)
 
     async def test_large_upload_and_download_cross_flow_control_windows(self):
-        body = b'x' * (256 * 1024)
+        body = b'x' * (2 * 1024 * 1024)
         task, request = await self.post(body)
         self.respond(request, body)
         self.assertEqual(await asyncio.wait_for(task, 2), body)
@@ -1017,7 +1015,7 @@ class H2WireTest(unittest.IsolatedAsyncioTestCase):
             stream=True))
         self.tasks.append(opening)
         request = await asyncio.wait_for(self.requests.get(), 2)
-        self.respond(request, b's' * (1024 * 1024))
+        self.respond(request, b's' * (2 * 1024 * 1024))
         response = await opening
         fast, fast_request = await self.post()
         self.respond(fast_request, b'f' * (4 * 1024 * 1024))
